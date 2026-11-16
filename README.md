@@ -76,6 +76,18 @@ Folder layout:
   01 Full episode/   02 Clips/   03 Quotes/   04 Points/   05 Carousel/
 ```
 
+### Word timing and find & replace
+
+- **Word timing.** Click a word to show its **In** and **Out** times under the word tools. You can:
+  - type a time
+  - use ↑ ↓ to move it 0.05 s (Shift moves 0.25 s)
+  - use the ‹ › buttons
+  - press [ or ] to set it to the playhead
+  - press ▶ to hear just that word
+
+  On the timeline, zoom in and the screens track shows every word as a block: drag a block's edge to move when that word comes in or goes out. Words next to it adjust so nothing overlaps.
+- **Find & replace** works on any text: letters, punctuation (, . ? ! … — " '), parts of words and whole phrases across words. A live count shows the matches. **Whole words** stops "is" from matching inside "this"; **Match case** is off by default. Leave *Replace with* empty to remove what you found.
+
 ## Keeping your work safe
 
 Everything is saved in this browser first. Clearing the browser, using another profile, or some cleanup apps can wipe it, so keep a second copy:

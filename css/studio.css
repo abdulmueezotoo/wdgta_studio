@@ -707,3 +707,11 @@ body:not([data-module="studio"]) .guests-only { display: block; }
 .backup-bar svg { color: var(--marker); flex: none; }
 .backup-bar span { flex: 1 1 320px; }
 .h-data .btn-row { display: flex; gap: 8px; flex-wrap: wrap; margin: 6px 0; }
+
+/* ---------------- word timing + find ---------------- */
+.wb-time { display: flex; flex-wrap: wrap; align-items: center; gap: 3px; padding-top: 6px; border-top: 1px solid var(--line); }
+.wb-tl { font: 500 11px/1 var(--mono); color: var(--muted); text-transform: uppercase; letter-spacing: .08em; margin: 0 2px 0 6px; }
+.wb-tl:first-child { margin-left: 0; }
+.wb-time input { width: 74px; text-align: center; font-size: 12px; padding: 6px 4px; }
+.ib.ib-sm { width: 26px; height: 30px; font-size: 15px; }
+.find-count { margin-left: auto; font-size: 11px; color: var(--muted); }

@@ -319,6 +319,7 @@ function enterWorkspace() {
   resizeCanvas();
 }
 function allWords() { return state.cards.flatMap((c) => c.words); }
+const fmtWordTime = (t) => `${Math.floor(t / 60)}:${(t % 60).toFixed(2).padStart(5, '0')}`;
 
 function renderCards() {
   const frag = document.createDocumentFragment();
@@ -369,7 +370,8 @@ function updateWordbar() {
   $('wKey').title = isKey ? 'Yellow word: click to make it white again (Y)' : 'Make this word yellow (Y)';
   $('wSplit').disabled = sel.w === 0;
   $('wJoin').disabled = sel.c === 0;
-  $('wTime').textContent = `${fmtTime(wd.s, true)} – ${fmtTime(wd.e, true)}`;
+  if (document.activeElement !== $('wIn')) $('wIn').value = fmtWordTime(wd.s);
+  if (document.activeElement !== $('wOut')) $('wOut').value = fmtWordTime(wd.e);
   $('wMark').value = wd.mark || '';
   if (document.activeElement !== $('wNote')) $('wNote').value = c.note || '';
 }
@@ -379,6 +381,7 @@ function selectWord(ci, wi, seek = true) {
   document.querySelector(`.w[data-c="${ci}"][data-w="${wi}"]`)?.classList.add('is-sel');
   updateWordbar();
   if (seek) { audio.currentTime = state.cards[ci].words[wi].s; updateTime(); drawPreview(); }
+  drawTimeline();
   $('wordText').focus(); $('wordText').select();
 }
 function shiftKeys(c, from, delta) { c.keys = c.keys.map((k) => (k > from ? k + delta : k)); }
@@ -447,25 +450,130 @@ function repickKeys() {
   for (const c of state.cards) c.keys = autoKeys(c.words, state.settings.maxKeys);
   changed();
 }
+// ---------------- find and replace (any characters, punctuation, phrases) ----------------
+const escRe = (t) => t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+/** A regex for the find text. "Whole words" only adds a boundary where the find text starts or ends with a letter or number. */
+function findRegex(find, whole, matchCase) {
+  const isWordCh = (ch) => /[\p{L}\p{N}]/u.test(ch);
+  let src = escRe(find).replace(/\s+/g, '\\s+');
+  if (whole && isWordCh(find[0])) src = '(?<![\\p{L}\\p{N}])' + src;
+  if (whole && isWordCh(find[find.length - 1])) src = src + '(?![\\p{L}\\p{N}])';
+  return new RegExp(src, 'gu' + (matchCase ? '' : 'i'));
+}
+/** The transcript as one string, with a map from each character back to its word. */
+function flatText() {
+  const refs = []; let text = '';
+  state.cards.forEach((c, ci) => c.words.forEach((w, wi) => {
+    if (text) text += ' ';
+    refs.push({ ci, wi, from: text.length, to: text.length + w.w.length });
+    text += w.w;
+  }));
+  return { text, refs };
+}
+function findMatches() {
+  const find = $('findText').value;
+  if (!find.trim() || !state.cards.length) return [];
+  const { text, refs } = flatText();
+  const re = findRegex(find.trim(), $('findWhole').checked, $('findCase').checked);
+  const out = [];
+  for (const m of text.matchAll(re)) {
+    if (!m[0].length) continue;
+    const a = m.index, b = m.index + m[0].length;
+    const first = refs.findIndex((r) => r.to > a), last = refs.findLastIndex((r) => r.from < b);
+    if (first < 0 || last < first) continue;
+    out.push({ a, b, first, last });
+  }
+  return { list: out, text, refs };
+}
+function updateFindCount() {
+  const r = findMatches();
+  const n = r.list ? r.list.length : 0;
+  $('findCount').textContent = $('findText').value.trim() ? `${n} match${n === 1 ? '' : 'es'}` : '';
+}
 function replaceAll() {
   const find = $('findText').value.trim();
-  const repl = $('replText').value.trim();
   if (!find) return;
-  const clean = (s) => s.toLowerCase().replace(/[^\p{L}\p{N}']/gu, '');
-  let n = 0;
+  const repl = $('replText').value; // may be empty: removes what you found
+  const { list, text, refs } = findMatches();
+  if (!list || !list.length) { $('findCount').textContent = 'No matches'; return; }
   snapshot();
-  for (const c of state.cards) for (const wd of c.words) {
-    if (clean(wd.w) === clean(find)) {
-      const trail = (wd.w.match(/[^\p{L}\p{N}']+$/u) || [''])[0];
-      wd.w = repl + trail; wd.edited = true; n++;
+  // work from the end so earlier positions stay valid
+  for (const m of [...list].reverse()) {
+    const fr = refs[m.first], lr = refs[m.last];
+    const newText = (text.slice(fr.from, m.a) + repl + text.slice(m.b, lr.to)).trim();
+    const span = refs.slice(m.first, m.last + 1).map((r) => state.cards[r.ci].words[r.wi]);
+    const s0 = span[0].s, e0 = span[span.length - 1].e;
+    const tokens = newText ? newText.split(/\s+/) : [];
+    const c = state.cards[fr.ci];
+    if (tokens.length === span.length) {
+      tokens.forEach((t, k) => { span[k].w = t; span[k].edited = true; });
+      continue;
     }
+    // different number of words: re-time them across the same span, inside the first word's screen
+    const weights = tokens.map((t) => Math.max(2, t.length)); const tot = weights.reduce((x, y) => x + y, 0) || 1;
+    let acc = s0;
+    const fresh = tokens.map((t, k) => { const d = (e0 - s0) * weights[k] / tot; const w = { w: t, s: +acc.toFixed(3), e: +(acc + d).toFixed(3), edited: true }; acc += d; return w; });
+    // remove the old words (last first), then insert the new ones where the first was
+    for (let k = m.last; k >= m.first; k--) {
+      const r = refs[k], cd = state.cards[r.ci];
+      cd.words.splice(r.wi, 1);
+      cd.keys = (cd.keys || []).filter((i) => i !== r.wi).map((i) => (i > r.wi ? i - 1 : i));
+    }
+    c.words.splice(fr.wi, 0, ...fresh);
+    c.keys = (c.keys || []).map((i) => (i >= fr.wi ? i + fresh.length : i));
   }
-  if (n && repl && $('replRemember').checked && !dict.some((d) => d.from.toLowerCase() === find.toLowerCase())) {
-    dict.push({ from: find, to: repl }); saveDict(); renderDict();
+  state.cards = state.cards.filter((c) => c.words.length);
+  if (repl.trim() && $('replRemember').checked && !/\s/.test(find) && /^[\p{L}\p{N}'’-]+$/u.test(find) && !dict.some((d) => d.from.toLowerCase() === find.toLowerCase())) {
+    dict.push({ from: find, to: repl.trim() }); saveDict(); renderDict();
   }
+  sel = null;
   $('replText').value = '';
-  $('replText').placeholder = n ? `Replaced ${n}` : 'No matches';
   changed();
+  $('findCount').textContent = `Replaced ${list.length}`;
+}
+
+// ---------------- word timing ----------------
+/** Move a word's start or end, keeping it in order with the words around it. */
+function setWordTime(ci, wi, edge, t) {
+  const flat = []; state.cards.forEach((c, a) => c.words.forEach((w, b) => flat.push({ w, a, b })));
+  const k = flat.findIndex((x) => x.a === ci && x.b === wi); if (k < 0) return;
+  const w = flat[k].w, prev = flat[k - 1]?.w, next = flat[k + 1]?.w;
+  const MIN = 0.04;
+  if (edge === 's') {
+    const lo = prev ? prev.s + MIN : 0, hi = w.e - MIN;
+    w.s = +Math.min(hi, Math.max(lo, t)).toFixed(3);
+    if (prev && prev.e > w.s) prev.e = w.s;
+  } else {
+    const lo = w.s + MIN, hi = next ? next.e - MIN : totalDur();
+    w.e = +Math.min(hi, Math.max(lo, t)).toFixed(3);
+    if (next && next.s < w.e) next.s = w.e;
+  }
+  w.timed = true;
+}
+function parseTime(str) {
+  const m = String(str).trim().match(/^(?:(\d+):)?(\d+(?:\.\d+)?)$/);
+  if (!m) return null;
+  return (m[1] ? +m[1] * 60 : 0) + +m[2];
+}
+function wordTimeEdit(edge, how) {
+  if (!sel) return;
+  const wd = state.cards[sel.c]?.words[sel.w]; if (!wd) return;
+  let t;
+  if (how === 'playhead') t = audio.currentTime || 0;
+  else if (typeof how === 'number') t = wd[edge] + how;
+  else { t = parseTime(how); if (t == null) { updateWordbar(); return; } }
+  snapshot();
+  setWordTime(sel.c, sel.w, edge, t);
+  persist(); tlInvalidate(); drawPreview(); updateWordbar();
+}
+function playWord() {
+  if (!sel || !audioFile) return;
+  const wd = state.cards[sel.c].words[sel.w];
+  exitPreviewMode();
+  audio.currentTime = Math.max(0, wd.s - 0.15); audio.play();
+  const stopAt = wd.e + 0.15;
+  const stop = () => { if (audio.currentTime >= stopAt) { audio.pause(); audio.removeEventListener('timeupdate', stop); } };
+  audio.addEventListener('timeupdate', stop);
 }
 
 // ---------------- preview ----------------
@@ -1099,6 +1207,8 @@ function setGain(g) {
   tlStatic = null; drawTimeline();
 }
 const tX = (t) => (t / Math.max(0.1, totalDur())) * tlW;
+/** Show single words (and let you drag their edges) once the timeline is zoomed in far enough. */
+const wordsOnTimeline = () => tlW / Math.max(0.1, totalDur()) >= 70;
 const xT = (x) => Math.min(totalDur(), Math.max(0, x / Math.max(1, tlW) * totalDur()));
 function tlInvalidate() { tlStatic = null; drawTimeline(); }
 function buildTimelineStatic() {
@@ -1143,11 +1253,24 @@ function buildTimelineStatic() {
   // screens
   const [sy, sh] = TL.screens;
   c.font = '500 10px "IBM Plex Mono", monospace';
+  const wordLevel = wordsOnTimeline();
   state.cards.forEach((cd, i) => {
     const nx = state.cards[i + 1];
     const x0 = tX(cardStart(cd)), x1 = Math.max(x0 + 2, tX(nx ? cardStart(nx) : cardEnd(cd))) - 1;
     c.fillStyle = cd.note || cd.words.some((w) => w.mark) ? '#3B2A22' : cd._spk === 'guest' ? '#26303B' : '#2C2A26';
     c.fillRect(x0, sy, x1 - x0, sh);
+    if (wordLevel) {
+      // zoomed in: each word as its own block, with handles you can drag to change when it comes in and goes out
+      c.fillStyle = '#3A3833'; c.fillRect(x0, sy, 2, sh);
+      cd.words.forEach((w, wi) => {
+        const a = tX(w.s), b = Math.max(a + 2, tX(w.e));
+        c.fillStyle = cd.keys.includes(wi) ? '#5A4A12' : w.timed ? '#33404A' : '#3D3A34';
+        c.fillRect(a + 1, sy + 4, b - a - 2, sh - 8);
+        c.fillStyle = '#8C887F'; c.fillRect(a, sy + 4, 1, sh - 8); c.fillRect(b - 1, sy + 4, 1, sh - 8);
+        if (b - a > 14) { c.save(); c.beginPath(); c.rect(a + 3, sy, b - a - 6, sh); c.clip(); c.fillStyle = cd.keys.includes(wi) ? '#FFC710' : '#E7ECF2'; c.fillText(w.w.toUpperCase(), a + 4, sy + sh / 2); c.restore(); }
+      });
+      return;
+    }
     if (x1 - x0 > 24) {
       c.save(); c.beginPath(); c.rect(x0 + 4, sy, x1 - x0 - 8, sh); c.clip();
       c.fillStyle = '#BFBAB0'; c.fillText(cd.words.map((w) => w.w).join(' ').toUpperCase(), x0 + 5, sy + sh / 2); c.restore();
@@ -1183,6 +1306,11 @@ function drawTimeline(follow = false) {
     const x0 = tX(cardStart(cd)), x1 = tX(nx ? cardStart(nx) : cardEnd(cd)) - 1;
     c.strokeStyle = '#E7ECF2'; c.lineWidth = 1; c.strokeRect(x0 + 0.5, TL.screens[0] + 0.5, Math.max(1, x1 - x0 - 1), TL.screens[1] - 1);
   }
+  if (sel && state.cards[sel.c]?.words[sel.w]) {
+    const w = state.cards[sel.c].words[sel.w];
+    const a = tX(w.s), b = Math.max(a + 2, tX(w.e));
+    c.strokeStyle = '#FFC710'; c.lineWidth = 2; c.strokeRect(a + 1, TL.screens[0] + 2, b - a - 2, TL.screens[1] - 4);
+  }
   const px = Math.round(tX(t));
   c.fillStyle = '#E7ECF2'; c.fillRect(px - 1, 0, 2, TL.h);
   c.beginPath(); c.moveTo(px - 5, 0); c.lineTo(px + 5, 0); c.lineTo(px, 7); c.fill();
@@ -1201,6 +1329,17 @@ function tlHit(x, y) {
       if (x > x0 && x < x1) return { kind: 'clip', i };
     }
   }
+  if (y >= TL.screens[0] && y <= TL.screens[0] + TL.screens[1] && wordsOnTimeline()) {
+    let best = null;
+    state.cards.forEach((cd, ci) => cd.words.forEach((w, wi) => {
+      for (const [edge, tt] of [['s', w.s], ['e', w.e]]) {
+        const d = Math.abs(x - tX(tt));
+        if (d <= 5 && (!best || d < best.d)) best = { kind: 'word-edge', edge, ci, wi, d };
+      }
+      if (!best && x > tX(w.s) && x < tX(w.e)) best = { kind: 'word', ci, wi, d: 99 };
+    }));
+    if (best) return best;
+  }
   return { kind: 'seek' };
 }
 function seekTo(t) {
@@ -1214,6 +1353,8 @@ tl.addEventListener('pointerdown', (e) => {
   const h = tlHit(e.offsetX, e.offsetY);
   tl.setPointerCapture(e.pointerId);
   if (h.kind === 'start' || h.kind === 'end') { tlDrag = { ...h, moved: false }; return; }
+  if (h.kind === 'word-edge') { selectWord(h.ci, h.wi, false); tlDrag = { ...h, moved: false }; drawTimeline(); return; }
+  if (h.kind === 'word') { selectWord(h.ci, h.wi, false); tlDrag = { kind: 'seek' }; seekTo(xT(e.offsetX)); return; }
   if (h.kind === 'clip') {
     const cl = state.clips[h.i];
     selClip = cl.id; setTab('clips'); renderClips(); tlInvalidate();
@@ -1227,11 +1368,17 @@ tl.addEventListener('pointerdown', (e) => {
 tl.addEventListener('pointermove', (e) => {
   if (!tlDrag) {
     const h = tlHit(e.offsetX, e.offsetY);
-    tl.style.cursor = h.kind === 'start' || h.kind === 'end' ? 'ew-resize' : 'pointer';
+    tl.style.cursor = h.kind === 'start' || h.kind === 'end' || h.kind === 'word-edge' ? 'ew-resize' : 'pointer';
     return;
   }
   const t = xT(e.offsetX);
   if (tlDrag.kind === 'seek') { seekTo(t); return; }
+  if (tlDrag.kind === 'word-edge') {
+    if (!tlDrag.moved) { snapshot(); tlDrag.moved = true; }
+    setWordTime(tlDrag.ci, tlDrag.wi, tlDrag.edge, t);
+    tlInvalidate(); drawPreview(); updateWordbar();
+    return;
+  }
   const cl = state.clips[tlDrag.i];
   if (!tlDrag.moved) { snapshot(); tlDrag.moved = true; }
   if (tlDrag.kind === 'start') cl.start = +Math.min(t, cl.end - 1).toFixed(2);
@@ -1239,6 +1386,7 @@ tl.addEventListener('pointermove', (e) => {
   tlInvalidate();
 });
 function tlEnd() {
+  if (tlDrag && tlDrag.moved && tlDrag.kind === 'word-edge') { persist(); tlDrag = null; return; }
   if (tlDrag && tlDrag.moved) { state.clips.sort((a, b) => a.start - b.start); persist(); renderClips(); }
   tlDrag = null;
 }
@@ -2523,6 +2671,20 @@ function bind() {
   $('btnRedo').onclick = redo;
   $('btnRegroup').onclick = regroup;
   $('btnReplace').onclick = replaceAll;
+  for (const id of ['findText', 'findWhole', 'findCase']) $(id).addEventListener('input', updateFindCount);
+  $('findText').addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); $('replText').focus(); } });
+  $('replText').addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); replaceAll(); } });
+  for (const [id, edge] of [['wIn', 's'], ['wOut', 'e']]) {
+    $(id).addEventListener('change', (e) => wordTimeEdit(edge, e.target.value));
+    $(id).addEventListener('keydown', (e) => {
+      e.stopPropagation();
+      if (e.key === 'Enter') { e.preventDefault(); wordTimeEdit(edge, e.target.value); e.target.blur(); }
+      if (e.key === 'ArrowUp' || e.key === 'ArrowDown') { e.preventDefault(); wordTimeEdit(edge, (e.key === 'ArrowUp' ? 1 : -1) * (e.shiftKey ? 0.25 : 0.05)); }
+    });
+  }
+  document.querySelectorAll('[data-tnudge]').forEach((b) => b.onclick = () => { const [edge, d] = b.dataset.tnudge.split(':'); wordTimeEdit(edge, +d); });
+  document.querySelectorAll('[data-tplay]').forEach((b) => b.onclick = () => wordTimeEdit(b.dataset.tplay, 'playhead'));
+  $('wPlayWord').onclick = playWord;
 
   $('btnPlay').onclick = togglePlay;
   $('fsPlay').onclick = togglePlay;
@@ -2686,6 +2848,7 @@ function bind() {
       }
       if (e.key.toLowerCase() === 's') { e.preventDefault(); splitAtPlayhead(); return; }
       if (e.key.toLowerCase() === 'y') { e.preventDefault(); yellowAtPlayhead(); return; }
+      if (e.key === '[' || e.key === ']') { e.preventDefault(); if (sel) wordTimeEdit(e.key === '[' ? 's' : 'e', 'playhead'); else notice('Click a word first, then press [ or ] to set when it starts or ends.', 3500); return; }
     }
     if (!typing && e.key === '?') { e.preventDefault(); $('keysDialog').showModal(); return; }
     if (selEl && !typing && /^Arrow/.test(e.key)) {
